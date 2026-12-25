@@ -158,6 +158,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _progressSaveTimer;
   Timer? _hudHintTimer;
   Timer? _statsTimer;
+  Timer? _streamStatsTimer;
   Timer? _liveConnectWatchdog;
   final LiveZapDebouncer _liveZapDebouncer = LiveZapDebouncer();
 
@@ -260,6 +261,10 @@ class _PlayerPageState extends State<PlayerPage> {
   Duration _bufferedPosition = Duration.zero;
   double _bufferingPercent = 0.0;
   double _proxySpeedBps = 0.0;
+  int _videoWidth = 0;
+  int _videoHeight = 0;
+  double _videoBitrateBps = 0.0;
+  double _cacheSpeedBps = 0.0;
   int _proxyActiveWorkers = 0;
   int _proxyEffectiveWorkers = 0;
   int _proxyMaxWorkers = 0;
@@ -419,6 +424,10 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     }
 
+    _streamStatsTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => unawaited(_pollStreamStats()),
+    );
     _loadCurrentMedia();
     _scheduleOsdAutoHide();
   }
@@ -941,6 +950,48 @@ class _PlayerPageState extends State<PlayerPage> {
     _publishTelemetry();
   }
 
+  Future<void> _pollStreamStats() async {
+    if (_isDisposing || !mounted || _isNativeEdrActive) return;
+    final platform = _player?.platform;
+    if (platform is! NativePlayer || platform.disposed) return;
+    try {
+      final bitrate =
+          double.tryParse(
+            (await platform.getProperty('video-bitrate')).toString(),
+          ) ??
+          0;
+      final cacheSpeed =
+          double.tryParse(
+            (await platform.getProperty('cache-speed')).toString(),
+          ) ??
+          0;
+      if (_isDisposing || !mounted) return;
+      final changed =
+          (bitrate - _videoBitrateBps).abs() > 10000 ||
+          (cacheSpeed - _cacheSpeedBps).abs() > 1024;
+      _videoBitrateBps = bitrate;
+      _cacheSpeedBps = cacheSpeed;
+      if (changed) _publishTelemetry();
+    } catch (_) {
+      // Property unavailable on some streams; keep last values.
+    }
+  }
+
+  String get _streamInfoLabel {
+    final parts = <String>[];
+    if (_videoWidth > 0 && _videoHeight > 0) {
+      parts.add('${_videoWidth}×$_videoHeight');
+    }
+    if (_videoBitrateBps > 0) {
+      parts.add('${(_videoBitrateBps / 1000000).toStringAsFixed(1)} Mbps');
+    }
+    final speed = _formatSpeed(
+      _proxySpeedBps > 0 ? _proxySpeedBps : _cacheSpeedBps,
+    );
+    if (speed.isNotEmpty) parts.add(speed);
+    return parts.join(' · ');
+  }
+
   void _publishTelemetry() {
     if (_showOsd) _telemetry.value = (_isBuffering, _topTelemetryLabel);
   }
@@ -1258,6 +1309,11 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted) return;
         if ((vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
+          if (vp.w != _videoWidth || vp.h != _videoHeight) {
+            _videoWidth = vp.w ?? 0;
+            _videoHeight = vp.h ?? 0;
+            _publishTelemetry();
+          }
           unawaited(_readMediaProperty(chapters: false));
           if (!widget.isLiveMode && _chapterQuery.retry && _chapterQuery.token == _openMediaToken) {
             unawaited(_readMediaProperty(chapters: true));
@@ -2110,6 +2166,8 @@ class _PlayerPageState extends State<PlayerPage> {
     ++_loadSeq;
     _statsTimer?.cancel();
     _statsTimer = null;
+    _streamStatsTimer?.cancel();
+    _streamStatsTimer = null;
     _osdTimer?.cancel();
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
@@ -4330,9 +4388,9 @@ class _PlayerPageState extends State<PlayerPage> {
     } else {
       parts.add('正在缓冲...');
     }
-    final speed = _formatSpeed(_proxySpeedBps);
-    if (speed.isNotEmpty) {
-      parts.add(speed);
+    final info = _streamInfoLabel;
+    if (info.isNotEmpty) {
+      parts.add(info);
     }
     return parts.join(' · ');
   }
@@ -4349,9 +4407,15 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   String get _topTelemetryLabel {
+    final info = _streamInfoLabel;
     final speed = _formatSpeed(_proxySpeedBps);
-    if (_isResolving) return '解析中';
+    if (_isResolving) return info.isEmpty ? '解析中' : '解析中 · $info';
     if (_isBuffering) {
+      if (info.isNotEmpty) {
+        return _isProxyAccelerated
+            ? '缓冲中 · $_proxyWorkerBadge · $info'
+            : '缓冲中 · $info';
+      }
       if (speed.isNotEmpty) {
         return _isProxyAccelerated
             ? '缓冲中 · $_proxyWorkerBadge · $speed'
@@ -4363,15 +4427,17 @@ class _PlayerPageState extends State<PlayerPage> {
       return '缓冲中...';
     }
     if (_isProxyAccelerated && speed.isNotEmpty) {
-      return '$_proxyWorkerBadge · $speed';
+      return info.isEmpty
+          ? '$_proxyWorkerBadge · $speed'
+          : '$_proxyWorkerBadge · $info';
     }
     if (!widget.isLiveMode && _duration.inMilliseconds > 0) {
       final aheadSec = (_bufferedPosition - _position).inSeconds;
       if (aheadSec >= 3) {
-        return '已缓冲 +${aheadSec}s';
+        return info.isEmpty ? '已缓冲 +${aheadSec}s' : '已缓冲 +${aheadSec}s · $info';
       }
     }
-    return '';
+    return info;
   }
 
   void _syncVideoViewAspectParameters(PlayerAspectSpec spec) {
@@ -4812,14 +4878,7 @@ class _PlayerPageState extends State<PlayerPage> {
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2.2,
-                                  color: CupoColors.red,
-                                ),
-                              ),
+                              const _YingxiaLoadingBars(),
                               const SizedBox(width: 12),
                               Flexible(
                                 child: Text(
@@ -5770,6 +5829,59 @@ class _OsdPillButton extends StatelessWidget {
                   ),
                 ),
         ),
+      ),
+    );
+  }
+}
+
+
+/// 映匣风格加载动画：三根竖条依次起伏（均衡器式），替代默认转圈。
+class _YingxiaLoadingBars extends StatefulWidget {
+  const _YingxiaLoadingBars();
+
+  @override
+  State<_YingxiaLoadingBars> createState() => _YingxiaLoadingBarsState();
+}
+
+class _YingxiaLoadingBarsState extends State<_YingxiaLoadingBars>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 26,
+      height: 18,
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: List.generate(3, (i) {
+              final phase = (_controller.value + i / 3) % 1.0;
+              final t = phase < 0.5 ? phase * 2 : (1 - phase) * 2;
+              final height = 6.0 + t * 12.0;
+              return Container(
+                width: 4,
+                height: height,
+                decoration: BoxDecoration(
+                  color: CupoColors.red,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              );
+            }),
+          );
+        },
       ),
     );
   }
