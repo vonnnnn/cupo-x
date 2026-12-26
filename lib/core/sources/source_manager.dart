@@ -24,7 +24,10 @@ import 'douban_discovery_engine.dart';
 import 'live_engine.dart';
 import 'pan_site_engine.dart';
 import 'pinyin_suggest_service.dart';
+import 'source_health.dart';
 import 'subscription_loader.dart';
+
+export 'source_health.dart';
 
 typedef _CatalogSnapshot = ({
   String url,
@@ -126,6 +129,9 @@ class SourceManager extends ChangeNotifier {
   bool _isLoadingHome = false;
   String _homeError = '';
   bool _initialized = false;
+  final Map<String, SiteHealthResult> _siteHealth = {};
+  bool _isCheckingHealth = false;
+  int _healthCheckedCount = 0;
 
   CatVodJsEngine get catvodJsEngine => _catvodJsEngine;
   PanResolver get panResolver => _panResolver;
@@ -136,6 +142,19 @@ class SourceManager extends ChangeNotifier {
   UpdateService get updateService => _updateService;
 
   List<SiteConfig> get sites => _sites;
+
+  /// Latest one-tap health probe results keyed by site key.
+  Map<String, SiteHealthResult> get siteHealth =>
+      Map<String, SiteHealthResult>.unmodifiable(_siteHealth);
+  bool get isCheckingHealth => _isCheckingHealth;
+  int get healthCheckedCount => _healthCheckedCount;
+
+  /// Sites confirmed broken by the last health probe (search unreachable
+  /// or detail interface returning nothing playable).
+  List<SiteConfig> get deadSites => [
+        for (final site in _sites)
+          if (_siteHealth[site.key]?.isDead ?? false) site,
+      ];
 
   /// Built-in Douban Discovery virtual site pinned #1 followed by all playable sites.
   List<SiteConfig> get allBrowsableSites => List<SiteConfig>.unmodifiable([
@@ -669,6 +688,167 @@ class SourceManager extends ChangeNotifier {
     if (_activeSiteKey == siteKey) {
       _activeSiteKey =
           _sites.isNotEmpty ? _sites.first.key : DoubanDiscoveryEngine.siteKey;
+      _resetHome();
+    }
+    await _publish(
+        cleanup: _catvodJsEngine.stopUnusedCatPawBundles(
+            keepBundleUrls: _extractCatPawBundleUrls(_sites)));
+  }
+
+  // ---------------------------------------------------------------------------
+  // One-tap source health check
+  // ---------------------------------------------------------------------------
+
+  static const List<String> _healthProbeKeywords = ['斗罗大陆', '狂飙'];
+  static const Duration _healthSearchTimeout = Duration(seconds: 15);
+  static const Duration _healthDetailTimeout = Duration(seconds: 15);
+
+  /// Probes every imported site: runs a real search and, when a result
+  /// comes back, fetches its detail page. Results land in [siteHealth]
+  /// incrementally (listeners are notified as each site finishes) so the
+  /// settings list can mark dead sources live. Returns the full map.
+  Future<Map<String, SiteHealthResult>> checkAllSitesHealth({
+    int concurrency = 4,
+  }) async {
+    if (_isCheckingHealth) return siteHealth;
+    final targets = List<SiteConfig>.from(_sites);
+    _isCheckingHealth = true;
+    _healthCheckedCount = 0;
+    _siteHealth.clear();
+    notifyListeners();
+    try {
+      var next = 0;
+      Future<void> worker() async {
+        while (next < targets.length) {
+          final site = targets[next++];
+          final result = await _probeSiteHealth(site);
+          _siteHealth[site.key] = result;
+          _healthCheckedCount++;
+          notifyListeners();
+        }
+      }
+
+      final workers =
+          concurrency.clamp(1, targets.isEmpty ? 1 : targets.length);
+      await Future.wait(List.generate(workers, (_) => worker()));
+    } finally {
+      _isCheckingHealth = false;
+      notifyListeners();
+    }
+    return siteHealth;
+  }
+
+  Future<SiteHealthResult> _probeSiteHealth(SiteConfig site) async {
+    final watch = Stopwatch()..start();
+    SiteHealthResult finish(SiteHealthStatus status,
+            {String detail = '', int resultCount = 0}) =>
+        SiteHealthResult(
+          siteKey: site.key,
+          status: status,
+          elapsedMs: watch.elapsedMilliseconds,
+          detail: detail,
+          resultCount: resultCount,
+          checkedAt: DateTime.now(),
+        );
+    try {
+      var items = const <VodItem>[];
+      for (final keyword in _healthProbeKeywords) {
+        items = await _searchSite(site, keyword)
+            .timeout(_healthSearchTimeout);
+        if (items.isNotEmpty) break;
+      }
+      if (items.isEmpty) {
+        return finish(SiteHealthStatus.empty, detail: '搜索无结果');
+      }
+      final first = items.first;
+      final detail = await _fetchSiteDetail(site, first)
+          .timeout(_healthDetailTimeout);
+      if (detail == null || detail.playSources.isEmpty) {
+        return finish(SiteHealthStatus.detailBroken,
+            detail: '详情接口没返回播放源', resultCount: items.length);
+      }
+      return finish(SiteHealthStatus.ok, resultCount: items.length);
+    } on TimeoutException {
+      return finish(SiteHealthStatus.unreachable, detail: '超时');
+    } catch (e) {
+      return finish(SiteHealthStatus.unreachable,
+          detail: HttpClient.redactCredentialsInText('$e'));
+    }
+  }
+
+  Future<List<VodItem>> _searchSite(SiteConfig site, String keyword) {
+    return switch (site.type) {
+      SiteType.catvodJs => _catvodJsEngine.search(site, keyword),
+      SiteType.panHtml => _panSiteEngine.search(site, keyword),
+      SiteType.cmsJson || SiteType.cmsXml => _cmsEngine.search(site, keyword),
+    };
+  }
+
+  Future<VodItem?> _fetchSiteDetail(SiteConfig site, VodItem item) {
+    return switch (site.type) {
+      SiteType.catvodJs =>
+        _catvodJsEngine.fetchDetail(site, item.id, fallbackTitle: item.title),
+      SiteType.panHtml => _panSiteEngine.fetchDetail(site, item.id),
+      SiteType.cmsJson || SiteType.cmsXml =>
+        _cmsEngine.fetchDetail(site, item.id),
+    };
+  }
+
+  /// Enables/disables a single site. Disabled sites stay in the list but
+  /// are skipped by aggregate search and cannot become the active site.
+  Future<void> setSiteEnabled(String siteKey, bool enabled) async {
+    if (!_sites.any((s) => s.key == siteKey && s.enabled != enabled)) return;
+    final updated = [
+      for (final s in _sites)
+        if (s.key == siteKey) s.copyWith(enabled: enabled) else s,
+    ];
+    await _replaceSites(updated);
+  }
+
+  /// One-tap disable of every site confirmed dead by the health probe.
+  /// Returns how many sites were disabled.
+  Future<int> disableDeadSites() async {
+    final deadKeys = deadSites.map((s) => s.key).toSet();
+    if (deadKeys.isEmpty) return 0;
+    final updated = [
+      for (final s in _sites)
+        if (deadKeys.contains(s.key) && s.enabled)
+          s.copyWith(enabled: false)
+        else
+          s,
+    ];
+    final count =
+        updated.where((s) => !s.enabled && deadKeys.contains(s.key)).length;
+    await _replaceSites(updated);
+    return count;
+  }
+
+  /// One-tap removal of every site confirmed dead by the health probe.
+  /// Returns how many sites were removed.
+  Future<int> removeDeadSites() async {
+    final deadKeys = deadSites.map((s) => s.key).toSet();
+    if (deadKeys.isEmpty) return 0;
+    final updated = _sites.where((s) => !deadKeys.contains(s.key)).toList();
+    for (final key in deadKeys) {
+      _siteHealth.remove(key);
+    }
+    await _replaceSites(updated);
+    return deadKeys.length;
+  }
+
+  Future<void> _replaceSites(List<SiteConfig> updated) async {
+    _beginSelection();
+    _sites = List.unmodifiable(updated);
+    _catalogChanged();
+    if (!_sites.any((s) => s.key == _activeSiteKey && s.enabled)) {
+      SiteConfig? firstEnabled;
+      for (final s in _sites) {
+        if (s.enabled) {
+          firstEnabled = s;
+          break;
+        }
+      }
+      _activeSiteKey = firstEnabled?.key ?? DoubanDiscoveryEngine.siteKey;
       _resetHome();
     }
     await _publish(

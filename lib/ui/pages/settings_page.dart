@@ -583,6 +583,134 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   // ---------------------------------------------------------------------------
+  // One-tap source health check (筛挂了的盘)
+  // ---------------------------------------------------------------------------
+
+  Future<void> _checkSitesHealth() async {
+    final manager = widget.sourceManager;
+    if (manager.sites.isEmpty || manager.isCheckingHealth) return;
+    _toast('开始测 ${manager.sites.length} 个源：搜索 + 详情接口…');
+    final results = await manager.checkAllSitesHealth();
+    if (!mounted) return;
+    final dead = results.values.where((r) => r.isDead).length;
+    final ok = results.values
+        .where((r) => r.status == SiteHealthStatus.ok)
+        .length;
+    _toast(dead == 0
+        ? '测完：$ok 个正常，没有挂了的源'
+        : '测完：$ok 个正常，$dead 个挂了，可一键禁用/删除');
+  }
+
+  Widget _buildHealthSummary() {
+    final manager = widget.sourceManager;
+    final results = manager.siteHealth.values;
+    final ok =
+        results.where((r) => r.status == SiteHealthStatus.ok).length;
+    final dead = manager.deadSites.length;
+    final empty =
+        results.where((r) => r.status == SiteHealthStatus.empty).length;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: CupoColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: CupoColors.hairline),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            '测源结果：正常 $ok · 挂了 $dead · 无结果 $empty',
+            style: const TextStyle(
+              color: CupoColors.textPrimary,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (dead > 0) ...[
+            FilledButton.tonalIcon(
+              onPressed: () async {
+                final count = await manager.disableDeadSites();
+                _toast('已禁用 $count 个挂了的源（列表里可重新启用）');
+              },
+              icon: const Icon(Icons.block_outlined, size: 16),
+              label: Text('一键禁用挂了的 ($dead)'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => _confirmRemoveDeadSites(dead),
+              icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+              label: Text('一键删除挂了的 ($dead)'),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmRemoveDeadSites(int dead) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除挂了的源？'),
+        content: Text('将删除 $dead 个测源确认挂了的站源（搜索不通或详情接口没返回）。'
+            '无结果的源不会删。删除后重新导入订阅可恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final count = await widget.sourceManager.removeDeadSites();
+    _toast('已删除 $count 个挂了的源');
+  }
+
+  Widget _buildSiteHealthLine(SiteConfig site) {
+    final manager = widget.sourceManager;
+    final result = manager.siteHealth[site.key];
+    if (result == null) {
+      if (!manager.isCheckingHealth) return const SizedBox.shrink();
+      return const Padding(
+        padding: EdgeInsets.only(top: 2),
+        child: Text(
+          '测源中…',
+          style: TextStyle(color: CupoColors.textMuted, fontSize: 11.5),
+        ),
+      );
+    }
+    final color = switch (result.status) {
+      SiteHealthStatus.ok => const Color(0xFF4ADE80),
+      SiteHealthStatus.unreachable => CupoColors.red,
+      SiteHealthStatus.detailBroken => const Color(0xFFF59E0B),
+      SiteHealthStatus.empty => CupoColors.textMuted,
+    };
+    final extra = result.status == SiteHealthStatus.ok
+        ? ' · ${result.resultCount} 条结果'
+        : (result.detail.isEmpty ? '' : ' · ${result.detail}');
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Text(
+        '${result.label} · ${result.elapsedLabel}$extra',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: color,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Build
   // ---------------------------------------------------------------------------
 
@@ -701,6 +829,25 @@ class _SettingsPageState extends State<SettingsPage> {
                           icon: const Icon(Icons.add_rounded, size: 18),
                           label: const Text('手动添加站源'),
                         ),
+                        FilledButton.tonalIcon(
+                          onPressed: sites.isEmpty ||
+                                  widget.sourceManager.isCheckingHealth
+                              ? null
+                              : _checkSitesHealth,
+                          icon: widget.sourceManager.isCheckingHealth
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.health_and_safety_outlined,
+                                  size: 18),
+                          label: Text(widget.sourceManager.isCheckingHealth
+                              ? '测源中 ${widget.sourceManager.healthCheckedCount}/${sites.length}'
+                              : '一键测源（筛挂了的盘）'),
+                        ),
                         OutlinedButton.icon(
                           onPressed: _showAddLiveDialog,
                           icon: const Icon(Icons.live_tv_rounded, size: 18),
@@ -725,6 +872,10 @@ class _SettingsPageState extends State<SettingsPage> {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                      if (widget.sourceManager.siteHealth.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        _buildHealthSummary(),
+                      ],
                       const SizedBox(height: 8),
                       for (final site in sites)
                         Container(
@@ -765,13 +916,18 @@ class _SettingsPageState extends State<SettingsPage> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      site.name,
-                                      style: const TextStyle(
-                                        color: CupoColors.textPrimary,
+                                      site.enabled
+                                          ? site.name
+                                          : '${site.name}（已禁用）',
+                                      style: TextStyle(
+                                        color: site.enabled
+                                            ? CupoColors.textPrimary
+                                            : CupoColors.textMuted,
                                         fontSize: 13.5,
                                         fontWeight: FontWeight.w600,
                                       ),
                                     ),
+                                    _buildSiteHealthLine(site),
                                     Text(
                                       '${site.type.name} · ${HttpClient.maskUserInfoForDisplay(site.apiUrl)}',
                                       maxLines: 1,
@@ -803,12 +959,26 @@ class _SettingsPageState extends State<SettingsPage> {
                                     ),
                                   ),
                                 )
-                              else
+                              else if (site.enabled)
                                 TextButton(
                                   onPressed: () =>
                                       widget.sourceManager.setActiveSite(site.key),
                                   child: const Text('设为当前'),
                                 ),
+                              IconButton(
+                                onPressed: () => widget.sourceManager
+                                    .setSiteEnabled(site.key, !site.enabled),
+                                icon: Icon(
+                                  site.enabled
+                                      ? Icons.block_outlined
+                                      : Icons.check_circle_outline_rounded,
+                                  size: 18,
+                                  color: site.enabled
+                                      ? CupoColors.textMuted
+                                      : const Color(0xFF4ADE80),
+                                ),
+                                tooltip: site.enabled ? '禁用站源' : '启用站源',
+                              ),
                               IconButton(
                                 onPressed: () =>
                                     widget.sourceManager.removeSite(site.key),
