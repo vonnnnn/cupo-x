@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../utils/crash_blackbox.dart';
+
 class MediaChapter {
   const MediaChapter({required this.index, required this.title, required this.startMs});
 
@@ -147,6 +149,49 @@ class SeekRepeatAccelerator {
   void reset() => _repeats = 0;
 }
 
+abstract final class MpvRenderDiagnostics {
+  static final _renderPrefix = RegExp(
+    r'(?:^|[/_\-\s:])(?:vo|gpu|egl|mediacodec|vd)(?:$|[/_\-\s:])',
+    caseSensitive: false,
+  );
+  static final _path = RegExp(r'(?:[a-zA-Z]:[\\/]|(?<!\w)/|\\\\)[^\r\n]*');
+  static final _field = RegExp(r'^[a-zA-Z0-9_,+-]+$');
+
+  static bool shouldRecordDiagnosticLog({required String prefix, required String level}) =>
+      const {'warn', 'warning', 'error', 'fatal'}.contains(level.trim().toLowerCase()) &&
+      _renderPrefix.hasMatch(prefix.trim());
+
+  static String formatDiagnosticLog({
+    required String prefix,
+    required String level,
+    required String text,
+  }) {
+    final clean = CrashBlackBox.sanitize('$prefix $level $text')
+        .replaceAll(_path, '<path>')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return String.fromCharCodes(clean.runes.take(120));
+  }
+
+  static String _value(String? raw) {
+    final value = raw?.trim() ?? '';
+    return _field.hasMatch(value) ? value : '?';
+  }
+
+  static String formatRenderSnapshot({
+    required String configuredVo,
+    String? currentVo,
+    required String configuredHwdec,
+    String? currentHwdec,
+    int? width,
+    int? height,
+    String? pixelFormat,
+    String? hwPixelFormat,
+  }) => 'vo=${_value(configuredVo)}(cur=${_value(currentVo)}) '
+      'hwdec=${_value(configuredHwdec)}(cur=${_value(currentHwdec)}) '
+      '${width ?? '?'}x${height ?? '?'} pix=${_value(pixelFormat)}/${_value(hwPixelFormat)}';
+}
+
 /// Shared native playback options for both VOD and live streams.
 abstract final class MpvNativeConfig {
   static List<String> buildSeekCommand(Duration target, {required bool exact}) => [
@@ -182,12 +227,39 @@ abstract final class MpvNativeConfig {
       'http_persistent=0,max_reload=5,'
       'protocol_whitelist=[file,http,https,tcp,tls,crypto,data,udp,rtp]';
 
+  static const String androidVoGpu = 'gpu';
+  static const String androidVoMediacodecEmbed = 'mediacodec_embed';
+
+  static String normalizeAndroidVideoOutput(String? raw) =>
+      raw?.trim().toLowerCase() == androidVoMediacodecEmbed
+          ? androidVoMediacodecEmbed
+          : androidVoGpu;
+
+  static String? preferredVo({
+    required bool isAndroid,
+    String androidVideoOutput = androidVoGpu,
+  }) => isAndroid ? normalizeAndroidVideoOutput(androidVideoOutput) : null;
+
+  static String preferredHwdec({
+    required bool hardwareDecode,
+    required bool isAndroid,
+    String androidVideoOutput = androidVoGpu,
+  }) {
+    if (isAndroid && normalizeAndroidVideoOutput(androidVideoOutput) == androidVoMediacodecEmbed) {
+      return 'mediacodec';
+    }
+    if (!hardwareDecode) return 'no';
+    return isAndroid ? 'mediacodec,mediacodec-copy' : 'auto-safe';
+  }
+
   static Map<String, String> buildProperties({
     required int cacheSecs,
     required int demuxerMaxBytes,
     required int demuxerBackBytes,
     required int streamBufferBytes,
     required bool hardwareDecode,
+    bool isAndroid = false,
+    String androidVideoOutput = androidVoGpu,
     required String aspectOverride,
     required String keepAspect,
     required String panscan,
@@ -205,7 +277,11 @@ abstract final class MpvNativeConfig {
     'load-unsafe-playlists': 'yes',
     'stream-lavf-o': defaultStreamLavfOptions,
     'demuxer-lavf-o': defaultDemuxerLavfOptions,
-    'hwdec': hardwareDecode ? 'auto-safe' : 'no',
+    'hwdec': preferredHwdec(
+      hardwareDecode: hardwareDecode,
+      isAndroid: isAndroid,
+      androidVideoOutput: androidVideoOutput,
+    ),
     'hr-seek': 'no',
     'video-aspect-override': aspectOverride,
     'keepaspect': keepAspect,
@@ -216,6 +292,14 @@ abstract final class MpvNativeConfig {
     'audio-channels': audioChannels == 'stereo' ? 'stereo' : 'auto-safe',
     'sub-scale': subtitleScale.clamp(0.75, 1.5).toStringAsFixed(2),
     'sub-pos': subtitlePos.clamp(70, 100).toString(),
+    if (isAndroid && normalizeAndroidVideoOutput(androidVideoOutput) == androidVoGpu) ...{
+      'scale': 'bilinear',
+      'dscale': 'bilinear',
+      'cscale': 'bilinear',
+      'dither-depth': 'no',
+      'framedrop': 'vo',
+      if (!hardwareDecode) 'gpu-dumb-mode': 'yes',
+    },
   };
 
   static Future<void> applyProperties(
@@ -668,5 +752,54 @@ class MpvStreamErrorSelfHealState {
       return true;
     }
     return false;
+  }
+}
+
+abstract final class ProxyTelemetryBadge {
+  static String formatTopLabel({
+    required bool isResolving,
+    required bool isBuffering,
+    required double bufferingPercent,
+    required bool isProxyAccelerated,
+    required int activeWorkers,
+    required int effectiveWorkers,
+    required int maxWorkers,
+    required int proxyBufferedBytes,
+    required int proxyMaxMemoryBytes,
+    required double speedBps,
+    required int bufferedAheadSeconds,
+    required bool isLiveMode,
+  }) {
+    if (isResolving) return '解析中';
+    final speed = speedBps >= 1024
+        ? (speedBps >= 1024 * 1024
+            ? '${(speedBps / (1024 * 1024)).toStringAsFixed(1)} MB/s'
+            : '${(speedBps / 1024).toStringAsFixed(0)} KB/s')
+        : '';
+    final saturated = !isBuffering && isProxyAccelerated &&
+        effectiveWorkers >= 4 && activeWorkers <= 1 &&
+        (bufferedAheadSeconds >= 8 || (proxyMaxMemoryBytes > 0 &&
+            proxyBufferedBytes * 100 >= proxyMaxMemoryBytes * 70));
+    if (saturated) {
+      return bufferedAheadSeconds >= 3
+          ? '已缓冲 +${bufferedAheadSeconds}s'
+          : '缓冲已满';
+    }
+    final active = maxWorkers > 0 ? activeWorkers.clamp(0, maxWorkers) : activeWorkers;
+    final effective = effectiveWorkers > 0 ? effectiveWorkers : maxWorkers;
+    final worker = maxWorkers > 0
+        ? '${active > 0 ? active : effective}/$maxWorkers路加速'
+        : '并发加速';
+    if (isBuffering) {
+      if (speed.isNotEmpty) return isProxyAccelerated ? '缓冲中 · $worker · $speed' : '缓冲中 · $speed';
+      return bufferingPercent > 0 && bufferingPercent < 99.5
+          ? '缓冲中 ${bufferingPercent.round()}%'
+          : '缓冲中...';
+    }
+    if (isProxyAccelerated && (activeWorkers > 0 || speed.isNotEmpty)) {
+      return speed.isNotEmpty ? '$worker · $speed' : worker;
+    }
+    if (!isLiveMode && bufferedAheadSeconds >= 3) return '已缓冲 +${bufferedAheadSeconds}s';
+    return '';
   }
 }

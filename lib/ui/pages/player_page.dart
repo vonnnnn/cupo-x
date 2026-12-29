@@ -143,6 +143,11 @@ class _PlayerPageState extends State<PlayerPage> {
     isLiveMode: widget.isLiveMode,
   );
   VideoController? _videoController;
+  late final String _androidVideoOutputMode;
+  late final String _configuredHwdec;
+  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+  bool get _isAndroidMediacodecEmbed =>
+      _isAndroid && _androidVideoOutputMode == MpvNativeConfig.androidVoMediacodecEmbed;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
   final _osdPrimaryFocusNode = FocusNode(debugLabel: 'PlayerOsdPlayPause');
@@ -268,6 +273,7 @@ class _PlayerPageState extends State<PlayerPage> {
   int _proxyActiveWorkers = 0;
   int _proxyEffectiveWorkers = 0;
   int _proxyMaxWorkers = 0;
+  int _proxyBufferedBytes = 0;
   final AccountThrottleAutoSwitchGuard _throttleGuard =
       AccountThrottleAutoSwitchGuard();
   bool _hasAutoSwitchedThrottledStream = false;
@@ -368,6 +374,9 @@ class _PlayerPageState extends State<PlayerPage> {
     super.initState();
     CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'enter mode=${widget.isLiveMode ? "live" : "vod"}');
     final storage = widget.sourceManager.storage;
+    _androidVideoOutputMode = _isAndroid && storage.isInitialized
+        ? storage.androidVideoOutputMode
+        : MpvNativeConfig.androidVoGpu;
     _initEpisode();
     _speed = storage.defaultSpeed;
     _aspectMode = storage.aspectRatioMode;
@@ -393,15 +402,24 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
       _player = player;
+      final hardwareDecode = storage.hardwareDecode;
+      _configuredHwdec = MpvNativeConfig.preferredHwdec(
+        hardwareDecode: hardwareDecode,
+        isAndroid: _isAndroid,
+        androidVideoOutput: _androidVideoOutputMode,
+      );
       _videoController = VideoController(
         player,
         configuration: VideoControllerConfiguration(
-          enableHardwareAcceleration: storage.hardwareDecode,
+          enableHardwareAcceleration: _isAndroidMediacodecEmbed || hardwareDecode,
+          vo: MpvNativeConfig.preferredVo(
+            isAndroid: _isAndroid,
+            androidVideoOutput: _androidVideoOutputMode,
+          ),
+          hwdec: _configuredHwdec,
         ),
       );
-      _mpvTuningFuture = _configureNativeMpv(
-        hardwareDecode: storage.hardwareDecode,
-      );
+      _mpvTuningFuture = _configureNativeMpv(hardwareDecode: hardwareDecode);
 
       if (_useAudioFocus) {
         _deviceControls.setAudioFocusLostHandler(({required isTransient}) {
@@ -444,6 +462,8 @@ class _PlayerPageState extends State<PlayerPage> {
       demuxerBackBytes: _mpvBuffers.demuxerBackBytes,
       streamBufferBytes: _mpvBuffers.streamBufferBytes,
       hardwareDecode: hardwareDecode,
+      isAndroid: _isAndroid,
+      androidVideoOutput: _androidVideoOutputMode,
       aspectOverride: spec.mpvAspectOverride,
       keepAspect: spec.mpvKeepAspect,
       panscan: spec.mpvPanscan,
@@ -518,15 +538,17 @@ class _PlayerPageState extends State<PlayerPage> {
     final nextMax = stats.maxConcurrency;
     final workersChanged = nextActive != _proxyActiveWorkers ||
         nextEffective != _proxyEffectiveWorkers ||
-        nextMax != _proxyMaxWorkers;
+        nextMax != _proxyMaxWorkers ||
+        stats.bufferedBytes != _proxyBufferedBytes;
     final shouldRefreshUi = _isBuffering || _showOsd;
+    _proxyActiveWorkers = nextActive;
+    _proxyEffectiveWorkers = nextEffective;
+    _proxyMaxWorkers = nextMax;
+    _proxyBufferedBytes = stats.bufferedBytes;
     if ((shouldRefreshUi &&
             ((nextSpeed - _proxySpeedBps).abs() >= 1024 || workersChanged)) ||
         (nextSpeed == 0 && _proxySpeedBps != 0)) {
       _proxySpeedBps = nextSpeed;
-      _proxyActiveWorkers = nextActive;
-      _proxyEffectiveWorkers = nextEffective;
-      _proxyMaxWorkers = nextMax;
       _publishBufferStatus();
     }
 
@@ -615,6 +637,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _proxyActiveWorkers = 0;
     _proxyEffectiveWorkers = 0;
     _proxyMaxWorkers = 0;
+    _proxyBufferedBytes = 0;
     _throttleGuard.reset();
     if (notify) _publishBufferStatus();
     _doviContainer = null;
@@ -694,7 +717,8 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     final platform = _player?.platform;
     if (platform is NativePlayer) {
-      await _setMpvProperty(platform, 'sub-visibility', decision.mpvSubVisibility);
+      final visibility = _isAndroidMediacodecEmbed ? 'no' : decision.mpvSubVisibility;
+      await _setMpvProperty(platform, 'sub-visibility', visibility);
       await _setMpvProperty(platform, 'sub-ass', decision.mpvSubAss);
     }
     if (_isDisposing || !mounted) return;
@@ -977,7 +1001,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  String get _streamInfoLabel {
+  String _streamInfoLabel({bool includeSpeed = true}) {
     final parts = <String>[];
     if (_videoWidth > 0 && _videoHeight > 0) {
       parts.add('${_videoWidth}×$_videoHeight');
@@ -985,10 +1009,12 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_videoBitrateBps > 0) {
       parts.add('${(_videoBitrateBps / 1000000).toStringAsFixed(1)} Mbps');
     }
-    final speed = _formatSpeed(
-      _proxySpeedBps > 0 ? _proxySpeedBps : _cacheSpeedBps,
-    );
-    if (speed.isNotEmpty) parts.add(speed);
+    if (includeSpeed) {
+      final speed = _formatSpeed(
+        _proxySpeedBps > 0 ? _proxySpeedBps : _cacheSpeedBps,
+      );
+      if (speed.isNotEmpty) parts.add(speed);
+    }
     return parts.join(' · ');
   }
 
@@ -1097,7 +1123,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Future<void> _readMediaProperty({required bool chapters}) async {
+  Future<void> _readMediaProperty({required bool chapters, VideoParams? videoParams}) async {
     if (_isDisposing || !mounted || _isNativeEdrActive) return;
     final platform = _player?.platform;
     if (platform is! NativePlayer || platform.disposed) return;
@@ -1117,9 +1143,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
     markQuery(retry: false);
     final name = chapters ? 'chapter-list' : 'hwdec-current';
-    String? raw;
+    final snapshot = _isAndroid && firstRead ? videoParams : null;
+    String? raw, currentVo;
     try {
       raw = await platform.getProperty(name);
+      if (snapshot != null) currentVo = await platform.getProperty('current-vo');
     } on AssertionError catch (error) {
       if (!_isDisposing && mounted) debugPrint('[PlayerPage] $name: ${error.runtimeType}');
     } on Exception catch (error) {
@@ -1134,6 +1162,18 @@ class _PlayerPageState extends State<PlayerPage> {
       if (parsed.isEmpty && firstRead) markQuery(retry: true);
       if (parsed.isNotEmpty) _chapters.value = parsed;
     } else {
+      if (snapshot != null) {
+        CrashBlackBox.instance.recordBreadcrumb('VIDEO', MpvRenderDiagnostics.formatRenderSnapshot(
+          configuredVo: _androidVideoOutputMode,
+          currentVo: currentVo,
+          configuredHwdec: _configuredHwdec,
+          currentHwdec: raw,
+          width: snapshot.w,
+          height: snapshot.h,
+          pixelFormat: snapshot.pixelformat,
+          hwPixelFormat: snapshot.hwPixelformat,
+        ));
+      }
       final backend = raw?.trim().toLowerCase() ?? '';
       if (firstRead && (backend.isEmpty || backend == 'auto')) markQuery(retry: true);
       if (raw == null) return;
@@ -1209,6 +1249,29 @@ class _PlayerPageState extends State<PlayerPage> {
   void _bindPlayerStreams() {
     final player = _player;
     if (player == null) return;
+    if (_isAndroid) {
+      var token = -1, count = 0;
+      var previous = '';
+      final elapsed = Stopwatch();
+      _subs.add(player.stream.log.listen((log) {
+        if (_isDisposing || !mounted) return;
+        if (token != _openMediaToken) {
+          token = _openMediaToken;
+          count = 0;
+          previous = '';
+        }
+        if (count >= 6 || (count > 0 && elapsed.elapsedMilliseconds < 1000)) return;
+        if (!MpvRenderDiagnostics.shouldRecordDiagnosticLog(prefix: log.prefix, level: log.level)) return;
+        final detail = MpvRenderDiagnostics.formatDiagnosticLog(
+          prefix: log.prefix, level: log.level, text: log.text,
+        );
+        if (detail == previous) return;
+        previous = detail;
+        count++;
+        elapsed..reset()..start();
+        CrashBlackBox.instance.recordBreadcrumb('MPV', detail);
+      }));
+    }
     _subs.add(
       player.stream.tracks.listen((tracks) {
         if (_isDisposing || !mounted) return;
@@ -1314,7 +1377,7 @@ class _PlayerPageState extends State<PlayerPage> {
             _videoHeight = vp.h ?? 0;
             _publishTelemetry();
           }
-          unawaited(_readMediaProperty(chapters: false));
+          unawaited(_readMediaProperty(chapters: false, videoParams: vp));
           if (!widget.isLiveMode && _chapterQuery.retry && _chapterQuery.token == _openMediaToken) {
             unawaited(_readMediaProperty(chapters: true));
           }
@@ -1546,11 +1609,11 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _syncDoviCorrection() async {
-    if (_isDisposing || !mounted) return;
+    if (_isDisposing || !mounted || _isAndroidMediacodecEmbed) return;
     if (widget.isLiveMode || _castDevice != null) return;
 
     final seq = _loadSeq;
-    final requireProfile5 = CupoDeviceProfile.isConstrainedTvOrLowMem &&
+    final requireProfile5 = !kIsWeb && Platform.isAndroid &&
         _doviPref == DoviEnginePreference.auto;
     final targetEngine = requireProfile5 && _doviContainerProfile != 5
         ? ActiveDoviEngine.none
@@ -1617,7 +1680,10 @@ class _PlayerPageState extends State<PlayerPage> {
           await _setMpvProperty(
             platform,
             'hwdec',
-            storage.hardwareDecode ? 'auto-safe' : 'no',
+            MpvNativeConfig.preferredHwdec(
+              hardwareDecode: storage.hardwareDecode,
+              isAndroid: true,
+            ),
           );
           if (_isDisposing || !mounted) return;
         }
@@ -4388,56 +4454,38 @@ class _PlayerPageState extends State<PlayerPage> {
     } else {
       parts.add('正在缓冲...');
     }
-    final info = _streamInfoLabel;
+    final info = _streamInfoLabel();
     if (info.isNotEmpty) {
       parts.add(info);
     }
     return parts.join(' · ');
   }
 
-  String get _proxyWorkerBadge {
-    final maxW = _proxyMaxWorkers;
-    if (maxW <= 0) return '并发加速';
-    final active = _proxyActiveWorkers.clamp(0, maxW);
-    final eff = _proxyEffectiveWorkers > 0 ? _proxyEffectiveWorkers : maxW;
-    if (active > 0) {
-      return '$active/$maxW路加速';
-    }
-    return '$eff/$maxW路加速';
-  }
 
   String get _topTelemetryLabel {
-    final info = _streamInfoLabel;
-    final speed = _formatSpeed(_proxySpeedBps);
-    if (_isResolving) return info.isEmpty ? '解析中' : '解析中 · $info';
-    if (_isBuffering) {
-      if (info.isNotEmpty) {
-        return _isProxyAccelerated
-            ? '缓冲中 · $_proxyWorkerBadge · $info'
-            : '缓冲中 · $info';
-      }
-      if (speed.isNotEmpty) {
-        return _isProxyAccelerated
-            ? '缓冲中 · $_proxyWorkerBadge · $speed'
-            : '缓冲中 · $speed';
-      }
-      if (_bufferingPercent > 0 && _bufferingPercent < 99.5) {
-        return '缓冲中 ${_bufferingPercent.round()}%';
-      }
-      return '缓冲中...';
-    }
-    if (_isProxyAccelerated && speed.isNotEmpty) {
-      return info.isEmpty
-          ? '$_proxyWorkerBadge · $speed'
-          : '$_proxyWorkerBadge · $info';
-    }
-    if (!widget.isLiveMode && _duration.inMilliseconds > 0) {
-      final aheadSec = (_bufferedPosition - _position).inSeconds;
-      if (aheadSec >= 3) {
-        return info.isEmpty ? '已缓冲 +${aheadSec}s' : '已缓冲 +${aheadSec}s · $info';
-      }
-    }
-    return info;
+    final aheadSec = !widget.isLiveMode && _duration.inMilliseconds > 0
+        ? (_bufferedPosition - _position).inSeconds
+        : 0;
+    final base = ProxyTelemetryBadge.formatTopLabel(
+      isResolving: _isResolving,
+      isBuffering: _isBuffering,
+      bufferingPercent: _bufferingPercent,
+      isProxyAccelerated: _isProxyAccelerated,
+      activeWorkers: _proxyActiveWorkers,
+      effectiveWorkers: _proxyEffectiveWorkers,
+      maxWorkers: _proxyMaxWorkers,
+      proxyBufferedBytes: _proxyBufferedBytes,
+      proxyMaxMemoryBytes: widget.sourceManager.panResolver.streamProxy.maxMemoryBytes,
+      speedBps: _proxySpeedBps,
+      bufferedAheadSeconds: aheadSec,
+      isLiveMode: widget.isLiveMode,
+    );
+    // von: append resolution/bitrate badge; speed already in upstream label
+    // when proxy/buffering, so only add it here when base has none.
+    final info = _streamInfoLabel(includeSpeed: base.isEmpty);
+    if (info.isEmpty) return base;
+    if (base.isEmpty) return info;
+    return '$base · $info';
   }
 
   void _syncVideoViewAspectParameters(PlayerAspectSpec spec) {
